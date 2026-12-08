@@ -88,6 +88,17 @@ CREATE TABLE IF NOT EXISTS telemetry_report_facts (
     settings_hashes bigint[] NOT NULL,
     hps double precision[] NOT NULL
 );
+-- Diagnostic flags read by diagnostic_alerts.sql. Added after the table first
+-- shipped; rebuild_facts.sql fills them for stored reports.
+ALTER TABLE telemetry_report_facts
+    ADD COLUMN IF NOT EXISTS previous_run_rebooted boolean,
+    ADD COLUMN IF NOT EXISTS previous_miner_version text,
+    ADD COLUMN IF NOT EXISTS previous_build_commit text,
+    ADD COLUMN IF NOT EXISTS install_failures boolean,
+    ADD COLUMN IF NOT EXISTS unsupported_work_paused boolean,
+    ADD COLUMN IF NOT EXISTS error_event boolean,
+    ADD COLUMN IF NOT EXISTS pool_warning boolean,
+    ADD COLUMN IF NOT EXISTS pool_refused_at_limit boolean;
 CREATE INDEX IF NOT EXISTS telemetry_report_facts_received ON telemetry_report_facts (received_at);
 
 -- The only definition of the derived row; the trigger and rebuild_facts.sql read it.
@@ -106,10 +117,22 @@ SELECT r.report_id, r.installation_id, r.received_at,
        jsonb_hash_extended(telemetry_alert_build(p), 0) AS build_hash,
        jsonb_hash_extended(jsonb_build_array(p #> '{hardware,cpu_model}', p #> '{hardware,os}',
                                              telemetry_performance_context(p)), 0) AS context_hash,
-       s.settings_hashes, s.hps
+       s.settings_hashes, s.hps,
+       (d->>'previous_run_rebooted')::boolean AS previous_run_rebooted,
+       d #>> '{previous_run,miner_version}' AS previous_miner_version,
+       d #>> '{previous_run,build_commit}' AS previous_build_commit,
+       (d #>> '{update,install_failures}')::bigint > 0 AS install_failures,
+       (d->>'unsupported_work_paused_secs')::bigint > 0 AS unsupported_work_paused,
+       jsonb_path_exists(d, '$.events[*] ? (@.code == $codes[*])',
+           '{"codes": ["error", "backend_error", "backend_quarantined", "run_failed", "rust_panic"]}') AS error_event,
+       jsonb_path_exists(d, '$.events[*] ? (@.detail.operation == $operations[*])',
+           '{"operations": ["pool_resolve", "pool_connect", "pool_read", "pool_write", "pool_login"]}') AS pool_warning,
+       jsonb_path_exists(d, '$.events[*] ? (@.detail.operation == $operations[*] && @.detail.reason == "pool_connection_limit")',
+           '{"operations": ["pool_resolve", "pool_connect", "pool_read", "pool_write", "pool_login"]}') AS pool_refused_at_limit
 FROM telemetry_reports r
 -- Each payload reference would otherwise decompress the stored value again.
 CROSS JOIN LATERAL unnest(ARRAY[r.payload || '{}'::jsonb]) p
+CROSS JOIN LATERAL (SELECT NULLIF(p->'diagnostics', 'null'::jsonb) AS d) diagnostics
 CROSS JOIN LATERAL (
     SELECT coalesce(array_agg(g.settings_hash ORDER BY g.position), '{}') AS settings_hashes,
            coalesce(array_agg(g.hps ORDER BY g.position), '{}') AS hps
@@ -134,11 +157,15 @@ BEGIN
             report_id, installation_id, received_at, debug_build, version, periodic,
             has_diagnostics, build_commit, settled, previous_run_unclean,
             dropped_diagnostics, hardware_hash, build_hash,
-            context_hash, settings_hashes, hps)
+            context_hash, settings_hashes, hps, previous_run_rebooted,
+            previous_miner_version, previous_build_commit, install_failures,
+            unsupported_work_paused, error_event, pool_warning, pool_refused_at_limit)
         SELECT report_id, installation_id, received_at, debug_build, version, periodic,
                has_diagnostics, build_commit, settled, previous_run_unclean,
-            dropped_diagnostics, hardware_hash, build_hash,
-               context_hash, settings_hashes, hps
+               dropped_diagnostics, hardware_hash, build_hash,
+               context_hash, settings_hashes, hps, previous_run_rebooted,
+               previous_miner_version, previous_build_commit, install_failures,
+               unsupported_work_paused, error_event, pool_warning, pool_refused_at_limit
         FROM telemetry_report_facts_source WHERE report_id = NEW.report_id;
     EXCEPTION WHEN OTHERS THEN
         RAISE WARNING 'telemetry_report_facts skipped one report: %', SQLSTATE;

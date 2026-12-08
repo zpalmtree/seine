@@ -63,6 +63,30 @@ class ReportFactsSQLTests(unittest.TestCase):
         for column in ('hardware_hash', 'build_hash', 'context_hash'):
             self.assertIsInstance(row[column], int)
 
+    def test_diagnostic_flags_are_derived_for_alert_checks(self):
+        payload = self.fixture()
+        payload['diagnostics'] = {
+            'reason': 'periodic', 'previous_run_unclean': True, 'previous_run_rebooted': True,
+            'previous_run': {'miner_version': 'v0.3.1', 'build_commit': 'b' * 12},
+            'update': {'install_failures': 2}, 'unsupported_work_paused_secs': 30,
+            'events': [{'code': 'backend_quarantined'},
+                       {'code': 'warning', 'detail': {'operation': 'pool_connect',
+                                                      'reason': 'pool_connection_limit'}}]}
+        row = self.facts(self.insert(payload))
+        for flag in ('previous_run_rebooted', 'install_failures', 'unsupported_work_paused',
+                     'error_event', 'pool_warning', 'pool_refused_at_limit'):
+            self.assertIs(row[flag], True, flag)
+        self.assertEqual(row['previous_miner_version'], 'v0.3.1')
+        self.assertEqual(row['previous_build_commit'], 'b' * 12)
+        payload['diagnostics'] = {'reason': 'periodic', 'update': {'install_failures': 0},
+                                  'events': [{'code': 'warning', 'detail': {'operation': 'pool_read'}}]}
+        row = self.facts(self.insert(payload))
+        for flag in ('install_failures', 'error_event', 'pool_refused_at_limit'):
+            self.assertIs(row[flag], False, flag)
+        self.assertIs(row['pool_warning'], True)
+        self.assertIsNone(row['previous_run_rebooted'])
+        self.assertIsNone(self.facts(self.insert(self.fixture()))['error_event'])
+
     def test_hashes_follow_cohort_keys_and_ignore_free_memory(self):
         base = self.fixture()
         less_free = copy.deepcopy(base)

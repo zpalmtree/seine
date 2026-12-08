@@ -22,30 +22,14 @@ WITH installations AS MATERIALIZED (
       AND NOT debug_build AND has_diagnostics
     GROUP BY 1, 2, 3
 ), recent AS MATERIALIZED (
-    -- Only the last 25 hours read payloads, once each, into narrow columns.
-    SELECT installation_id, received_at, p->>'miner_version' AS version,
-           (d->>'previous_run_unclean')::boolean AS previous_run_unclean,
-           (d->>'previous_run_rebooted')::boolean AS previous_run_rebooted,
-           d #>> '{previous_run,miner_version}' AS previous_miner_version,
-           d #>> '{previous_run,build_commit}' AS previous_build_commit,
-           (d #>> '{update,install_failures}')::bigint > 0 AS install_failures,
-           (d->>'unsupported_work_paused_secs')::bigint > 0 AS paused,
-           -- Path queries are plain function calls and run in the parallel workers;
-           -- a sub-select per report would run on one process.
-           jsonb_path_exists(d, '$.events[*] ? (@.code == $codes[*])',
-               '{"codes": ["error", "backend_error", "backend_quarantined", "run_failed", "rust_panic"]}') AS error,
-           jsonb_path_exists(d, '$.events[*] ? (@.detail.operation == $operations[*])',
-               '{"operations": ["pool_resolve", "pool_connect", "pool_read", "pool_write", "pool_login"]}') AS pool_warning,
-           jsonb_path_exists(d, '$.events[*] ? (@.detail.operation == $operations[*] && @.detail.reason == "pool_connection_limit")',
-               '{"operations": ["pool_resolve", "pool_connect", "pool_read", "pool_write", "pool_login"]}') AS refused_at_limit
-    FROM telemetry_reports
-    -- Each payload reference would otherwise decompress the stored value again.
-    CROSS JOIN LATERAL unnest(ARRAY[payload || '{}'::jsonb]) p
-    CROSS JOIN LATERAL (SELECT p->'diagnostics' AS d) diagnostics
+    -- The last 25 hours of the same derived rows, with their diagnostic flags.
+    SELECT installation_id, received_at, version, previous_run_unclean,
+           previous_run_rebooted, previous_miner_version, previous_build_commit,
+           install_failures, unsupported_work_paused AS paused, error_event AS error,
+           pool_warning, pool_refused_at_limit AS refused_at_limit
+    FROM telemetry_report_facts
     WHERE received_at >= now() - interval '25 hours'
-      AND NOT (p->>'debug_build')::boolean
-      AND d IS NOT NULL
-      AND d <> 'null'::jsonb
+      AND NOT debug_build AND has_diagnostics
 ), build_versions AS (
     SELECT build_commit, min(version) AS version
     FROM installations
