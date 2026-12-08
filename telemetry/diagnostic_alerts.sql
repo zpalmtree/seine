@@ -9,6 +9,9 @@ SET LOCAL min_parallel_index_scan_size = 0;
 SET LOCAL min_parallel_table_scan_size = 0;
 SET LOCAL enable_memoize = off;
 SET LOCAL jit = off;
+-- Row estimates for the grouped CTEs are far too low; a nested loop joining
+-- unclean runs to their installations takes over a minute.
+SET LOCAL enable_nestloop = off;
 SET LOCAL work_mem = '64MB';
 SET LOCAL TIME ZONE 'America/New_York';
 -- Alert evaluation needs counts, not the full seven-day hardware/event clusters.
