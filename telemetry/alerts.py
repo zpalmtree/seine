@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -20,6 +21,10 @@ REPEAT_SECONDS = 4 * 3600
 REMINDER_CATEGORIES = {'infrastructure', 'ingestion', 'monitor'}
 CONFIRM_SECONDS = 240
 MAX_SENDS = 10
+POOL_OPEN_SECONDS = 15 * 60
+POOL_CLEAR_SECONDS = 30 * 60
+MONITOR_REPEAT_SECONDS = 24 * 3600
+EASTERN = ZoneInfo('America/New_York')
 # Installations with pool connection warnings in one hour, versus the prior day.
 POOL_SPIKE_MIN_INSTALLATIONS = 20
 POOL_SPIKE_FACTOR = 3
@@ -51,6 +56,10 @@ def evaluate(results):
         active.append(issue('infrastructure', 'health', 'Collector HTTPS, database, retention, disk or backup check failed. Run telemetry/deploy/check.sh --infrastructure-only.'))
     quality = results.get('quality')
     if quality is not None:
+        if quality.get('all_samples_missing'):
+            active.append(issue('quality', ['all_samples_missing'],
+                                'At least five installations reported in 30 minutes and none supplied backend samples.',
+                                title='No backend samples across the fleet', severity='critical'))
         for row in quality['versions']:
             count = row['sustained_inventory_only_installations']
             if count >= 5:
@@ -68,6 +77,7 @@ def evaluate(results):
                     'Installations repeatedly send hardware inventory without hashrate samples. '
                     'Missing samples do not establish that mining stopped.',
                     version=label(row['version']), affected=count, action=action,
+                    digest=legacy or count * 200 < row.get('installations', 0) or bool(quality.get('all_samples_missing')),
                     severity='info' if legacy else 'warning'))
     diagnostics = results.get('diagnostics')
     if diagnostics is not None:
@@ -81,23 +91,29 @@ def evaluate(results):
                 if row.get('needs_attention', count >= 3):
                     version = label(row['version'])
                     attribution = ''
+                    presentation = {}
                     if field == 'recent_unclean_versions':
                         version = ('Unknown previous version' if row['version'] == 'unknown'
                                    else f'Previous run {version}')
                         attribution = ' The restarting version is not assumed to be the interrupted version.'
                         # Reboots and single restarts of new installations are not counted.
                         count = row.get('counted_installations', count)
+                        total = row.get('installations_24h')
+                        presentation = dict(digest=True, affected=count, version=label(row['version']))
+                        if total:
+                            presentation['unclean_rate'] = count / total
                         uncounted = row['affected_installations'] - count
                         if uncounted:
                             attribution += f' {uncounted} more after a reboot or one restart of a new installation are not counted.'
-                    active.append(issue('diagnostics', [field, row['version']], f'{version}: {count} installations with {title} in 24 hours.{attribution} Run telemetry/agent_report.py for issue clusters.'))
+                    active.append(issue('diagnostics', [field, row['version']], f'{version}: {count} installations with {title} in 24 hours.{attribution} Run telemetry/agent_report.py for issue clusters.', **presentation))
         pool = diagnostics.get('pool_connection_warnings')
         if pool is not None:
             known.add('pool')
             recent = pool['last_hour_installations']
             baseline = float(pool['baseline_hourly_installations'] or 0)
             if recent >= max(POOL_SPIKE_MIN_INSTALLATIONS, POOL_SPIKE_FACTOR * baseline):
-                active.append(issue('pool', 'connection_spike', f'{recent} installations reported pool connection failures in the last hour (prior-day average {baseline:.0f}/hour); {pool["last_hour_limit_installations"]} were refused at the pool connection limit. Check bntpool Stratum, the gateway and DNS.'))
+                active.append(issue('pool', 'connection_spike', f'{recent} installations reported pool connection failures in the last hour (prior-day average {baseline:.0f}/hour); {pool["last_hour_limit_installations"]} were refused at the pool connection limit. Check gateway and network health. Reports do not identify the pool.',
+                                    title='Pool connection warnings increased', affected=recent))
     performance = results.get('performance')
     if performance is not None:
         known.add('ingestion')
@@ -123,7 +139,7 @@ def evaluate(results):
                         'performance', key,
                         f'{summary} with no version change.{model} The miner is the same, so check '
                         'the host or environment first.',
-                        title='Hashrate drop on an unchanged version'))
+                        title='Hashrate drop on an unchanged version', digest=True))
                 else:
                     active.append(issue(
                         'performance', key,
@@ -189,56 +205,111 @@ def save(path, state):
     os.replace(temporary, path)
 
 
+def daily_summary(items):
+    lines = []
+    for item in items:
+        if item['category'] == 'quality':
+            lines.append(f"{item['version']}: {item['affected']} installations lack hashrate samples.")
+        elif 'unclean_rate' in item:
+            lines.append(f"{item['version']}: {item['affected']} installations "
+                         f"({item['unclean_rate']:.1%}) reported unclean exits. Cause unknown.")
+        else:
+            lines.append(item['summary'])
+    return issue('digest', 'daily', '\n'.join(lines), title='Fleet observations since the last summary', severity='info')
+
+
 def advance(state, active, known, now, send, persist):
-    """Two spaced observations to open/clear, retry failed delivery next check."""
-    current = {item['key']: item for item in active}
+    """Confirm changes on observed checks only. Persist after each successful delivery."""
     incidents = state.setdefault('incidents', {})
-    if now - state.get('last_check', now) > 900:
-        for record in incidents.values():
-            record.pop('clear_since', None)
-            if record['last_sent'] is None:
-                record['first_seen'] = now
+    daily = state.setdefault('daily', {})
+    gap = now - state.get('last_check', now) > 900
     state['last_check'] = now
-    for key, item in current.items():
+    current = {}
+    rates = state.setdefault('unclean_rates', {})
+    if 'diagnostics' in known:
+        observed = {item['key'] for item in active if 'unclean_rate' in item}
+        for key in rates.keys() - observed:
+            del rates[key]
+    for item in active:
+        key = item['key']
+        # A new step up from the background rate needs attention even if
+        # the release has been above the unclean-exit threshold for days.
+        if 'unclean_rate' in item:
+            rate = item['unclean_rate']
+            prior = rates.setdefault(key, {'at': now, 'rate': rate})
+            baseline = prior['rate']
+            if rate - baseline >= 0.10 - 1e-9:
+                item = dict(item, digest=False, title='Unclean exit rate increased',
+                            summary=f'Rate rose from {baseline:.1%} to {rate:.1%}. ' + item['summary'])
+            elif rate < baseline or now - prior['at'] >= 86400:
+                rates[key] = {'at': now, 'rate': rate}
+        if item.get('digest'):
+            daily[key] = item
+            # Legacy findings already posted before message IDs were stored
+            # now belong to the digest. Avoid a misleading recovery on upgrade.
+            if not incidents.get(key, {}).get('message_id'):
+                incidents.pop(key, None)
+            continue
+        daily.pop(key, None)
+        current[key] = item
         record = incidents.setdefault(key, {**item, 'first_seen': now, 'last_sent': None})
         record.update(item)
         record.pop('clear_since', None)
         record['last_seen'] = now
+
     sends = 0
-    # Oldest unsent notifications first; cap messages during widespread incidents.
     for key, record in sorted(list(incidents.items()), key=lambda pair: pair[1].get('last_sent') or 0):
-        if record['category'] not in known:
-            # A failed query also breaks consecutive confirmation of recovery.
+        category = record['category']
+        present = key in current
+        if gap or category not in known:
             record.pop('clear_since', None)
             if record['last_sent'] is None:
                 record['first_seen'] = now
+        if category not in known:
+            if record['last_sent'] is None:
+                record['awaiting_observation'] = True
             continue
-        present = key in current
+        if record.pop('awaiting_observation', False):
+            record['first_seen'] = now
         if present:
-            if now - record['first_seen'] < CONFIRM_SECONDS:
+            confirm = POOL_OPEN_SECONDS if category == 'pool' else CONFIRM_SECONDS
+            if now - record['first_seen'] < confirm:
                 continue
             if record['last_sent'] is not None:
-                if (record['category'] not in REMINDER_CATEGORIES
-                        or now - record['last_sent'] < REPEAT_SECONDS):
+                repeat = MONITOR_REPEAT_SECONDS if category == 'monitor' else REPEAT_SECONDS
+                if category not in REMINDER_CATEGORIES or now - record['last_sent'] < repeat:
                     continue
             transition = 'FIRING' if record['last_sent'] is None else 'REMINDER'
         else:
             if record['last_sent'] is None:
+                if category == 'pool' and record['last_seen'] - record['first_seen'] >= CONFIRM_SECONDS:
+                    daily[key] = dict(record, summary='Brief connection spike. ' + record['summary'])
                 del incidents[key]
                 continue
             clear_since = record.setdefault('clear_since', now)
-            if now - clear_since < CONFIRM_SECONDS:
+            if now - clear_since < (POOL_CLEAR_SECONDS if category == 'pool' else CONFIRM_SECONDS):
                 continue
             transition = 'CLEARED'
         if sends >= MAX_SENDS:
             break
-        send(transition, record, now)
+        message_id = send(transition, record, now)
         sends += 1
         if present:
             record['last_sent'] = now
+            if message_id:
+                record['message_id'] = message_id
         else:
             del incidents[key]
-        persist(state)  # Only acknowledge delivery after HTTP success.
+        persist(state)
+
+    local = datetime.fromtimestamp(now, EASTERN)
+    today = local.date().isoformat()
+    if sends < MAX_SENDS and local.hour >= 9 and state.get('digest_day') != today:
+        if daily:
+            send('DIGEST', daily_summary(daily.values()), now)
+            sends += 1
+        state['digest_day'] = today
+        daily.clear()
     persist(state)
     return sends
 
@@ -274,7 +345,7 @@ def format_message(transition, record, now):
     colors = {'critical': 0xE74C3C, 'warning': 0xF39C12, 'info': 0x3498DB}
     cleared = transition == 'CLEARED'
     status = {'FIRING': 'Active', 'REMINDER': 'Reminder', 'CLEARED': 'Cleared',
-              'SETUP TEST': 'Delivery test'}.get(transition, label(transition))
+              'DIGEST': 'Summary', 'SETUP TEST': 'Delivery test'}.get(transition, label(transition))
     fields = [
         {'name': 'Status', 'value': status, 'inline': True},
         {'name': 'Severity', 'value': severity.title(), 'inline': True},
@@ -305,15 +376,32 @@ def deliver(url, transition, record, now):
     validate_webhook(url)
     parsed = urlsplit(url)
     query = [(key, value) for key, value in parse_qsl(parsed.query) if key != 'wait']
-    url = urlunsplit(parsed._replace(query=urlencode(query + [('wait', 'true')])))
+    previous = record.get('message_id') if transition == 'CLEARED' else None
+    if previous:
+        if not previous.isdecimal():
+            raise ValueError('Invalid Discord message ID')
+        parsed = parsed._replace(path=parsed.path.rstrip('/') + '/messages/' + previous)
+    else:
+        query.append(('wait', 'true'))
+    url = urlunsplit(parsed._replace(query=urlencode(query)))
     body = json.dumps(format_message(transition, record, now)).encode()
-    request = urllib.request.Request(url, body, {'Content-Type': 'application/json', 'User-Agent': 'seine-telemetry-alerts/1'})
-    with urllib.request.build_opener(NoRedirect).open(request, timeout=10) as response:
-        if response.status != 200:
-            raise RuntimeError('Notification delivery failed')
-        result = json.loads(response.read(65536))
-        if not result.get('id'):
-            raise RuntimeError('Notification confirmation missing')
+    request = urllib.request.Request(url, body, {'Content-Type': 'application/json', 'User-Agent': 'seine-telemetry-alerts/1'},
+                                     method='PATCH' if previous else 'POST')
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=10) as response:
+            if response.status != 200:
+                raise RuntimeError('Notification delivery failed')
+            result = json.loads(response.read(65536))
+            if not result.get('id'):
+                raise RuntimeError('Notification confirmation missing')
+    except urllib.error.HTTPError as error:
+        if previous and error.code == 404:
+            # A deleted message has no active notification left to clear.
+            print(f"Original notification unavailable for {record['key']}.")
+            return None
+        raise
+    print(f"Delivered {transition} {record['key']}.")
+    return result['id']
 
 
 def main():

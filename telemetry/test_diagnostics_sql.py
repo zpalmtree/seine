@@ -62,6 +62,31 @@ class DiagnosticSQLTests(unittest.TestCase):
         self.assertTrue(all(c['observed_mining_phase'] for c in clusters))
         self.assertNotIn('installation_id', json.dumps(result))
 
+    def test_quality_threshold_scales_without_masking_total_sample_loss(self):
+        sql = (Path(__file__).parent / 'data_quality.sql').read_text()
+        fixture = json.loads((Path(__file__).parent / 'diagnostics-fixture.json').read_text())
+        fixture['diagnostics']['reason'] = 'periodic'
+        fixture['miner_version'] = 'v0.3.1'
+        payload = json.dumps(fixture).replace("'", "''")
+        self.query(f"""
+          INSERT INTO telemetry_reports
+          SELECT md5(i::text || '/' || h::text), md5(i::text), now() - h * interval '1 hour',
+                 jsonb_set('{payload}'::jsonb, '{{backends}}', '[]'::jsonb)
+          FROM generate_series(1,5) i, unnest(array[0,3,5]) h;
+          INSERT INTO telemetry_reports
+          SELECT md5(i::text), md5(i::text), now() - interval '1 hour', '{payload}'::jsonb
+          FROM generate_series(6,1001) i;
+        """)
+        missing = json.loads(self.query(sql))
+        self.assertTrue(missing['all_samples_missing'])
+        self.assertEqual(missing['status'], 'error')
+        self.query("UPDATE telemetry_reports SET received_at=now() WHERE report_id=md5('6')")
+        sparse = json.loads(self.query(sql))
+        self.assertFalse(sparse['all_samples_missing'])
+        self.assertEqual(sparse['status'], 'ok')
+        self.query("DELETE FROM telemetry_reports WHERE report_id=md5('1001')")
+        self.assertEqual(json.loads(self.query(sql))['status'], 'error')
+
     def test_errors_and_unclean_runs_scale_with_the_version_fleet(self):
         fixture = json.loads((Path(__file__).parent / 'diagnostics-fixture.json').read_text())
         fixture['diagnostics']['previous_run_unclean'] = False

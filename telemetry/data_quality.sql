@@ -62,6 +62,9 @@ WITH reports AS (
            count(DISTINCT installation_id) AS installations
     FROM inventory_context GROUP BY 1,2,3,4,5,6
     ORDER BY installations DESC, version, cpu, os LIMIT 30
+), recent_samples AS (
+    SELECT count(DISTINCT installation_id) >= 5 AND NOT coalesce(bool_or(has_samples), false) AS missing
+    FROM reports WHERE received_at >= now() - interval '30 minutes'
 ), versions AS (
     SELECT version, count(*) AS installations,
            count(*) FILTER (WHERE reports >= 3 AND span >= interval '2 hours'
@@ -72,14 +75,17 @@ WITH reports AS (
 SELECT jsonb_build_object(
     'window_hours', 6,
     'reports', (SELECT count(*) FROM reports),
+    'all_samples_missing', (SELECT missing FROM recent_samples),
     'reports_with_samples', (SELECT count(*) FROM reports WHERE has_samples),
     'reports_with_stable_samples', (SELECT count(*) FROM reports WHERE has_stable_samples),
     'inventory_only_reports', (SELECT count(*) FROM reports WHERE NOT has_samples),
     'inventory_only_clusters', coalesce((SELECT jsonb_agg(inventory_clusters) FROM inventory_clusters), '[]'::jsonb),
     'versions', coalesce((SELECT jsonb_agg(versions ORDER BY version) FROM versions), '[]'::jsonb),
     'newest_release_line', (SELECT format('v%s.%s', major, minor) FROM newest_line),
-    'status', CASE WHEN EXISTS (SELECT 1 FROM versions
-                                WHERE sustained_inventory_only_installations >= 5 AND NOT legacy)
+    'status', CASE WHEN (SELECT missing FROM recent_samples) OR EXISTS (
+                       SELECT 1 FROM versions
+                       WHERE sustained_inventory_only_installations >= 5 AND NOT legacy
+                         AND sustained_inventory_only_installations * 200 >= installations)
                    THEN 'error' ELSE 'ok' END
 );
 ROLLBACK;

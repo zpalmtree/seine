@@ -279,8 +279,8 @@ thresholds without constructing the full seven-day diagnostic clusters. Failed
 alert queries log a bounded failure category (including statement or lock timeout)
 without logging SQL, reports or connection credentials. No reports does not mean
 no failures.
-The full on-demand diagnostic report has a 30-second statement deadline;
-scheduled diagnostic checks retain a 15-second deadline.
+The full on-demand diagnostic report has a 60-second statement deadline and
+scheduled diagnostic checks use a 30-second deadline.
 The briefing groups typed details and phases separately and prioritizes recorded errors
 and structured causes before common warnings. Its `unclean_run_clusters` includes hardware,
 previous-build/phase/uptime and installation counts with hashes in the restart report.
@@ -294,7 +294,9 @@ Null fields mean unavailable evidence, including reports from older miners. Infr
 health is evaluated separately from sample-quality and miner-reliability assessments.
 `diagnostics.sql` also counts installations with pool connection warnings; the alert
 service flags a fleet-wide spike when at least 20 installations, and three times the
-prior day's hourly average, report them within an hour.
+prior day's hourly average, report them within an hour. A notification requires
+15 minutes above threshold. Recovery requires 30 minutes below it. Failed queries
+interrupt confirmation in both directions.
 `diagnostics.sql` flags a version on the newest release line when at least three
 installations, and at least 5% of that version's installations reporting in 24 hours,
 report errors or quarantines, or 10% report unclean previous runs. Unclean runs
@@ -307,9 +309,19 @@ uses `counted_installations`. Each row carries `installations_24h`, `legacy` and
 explicitly unknown-version bucket of unattributed interrupted runs stay listed but
 never raise attention. Failed self-update installs and mining paused on unsupported
 work still flag any version at three installations. Single-installation failures and
-warnings remain visible below these thresholds. The five-minute server check records
-these incidents in systemd/journald; the separate alert timer sends aggregate incidents to the configured Discord destination
+warnings remain visible below these thresholds. The five-minute server check fails on actionable sampling, error, update and
+paused-mining findings. The alert timer sends aggregate incidents to the configured Discord destination
 (see the production runbook). It never sends raw report payloads.
+
+The first check after 9 a.m. Eastern sends a single summary if background
+findings accumulated. It includes unclean exits, smaller or legacy sample gaps,
+brief repeated pool warnings and hashrate drift on unchanged releases.
+An increase of at least ten percentage points above an observed unclean-exit
+baseline triggers a separate alert. The baseline follows decreases and refreshes
+after a day outside an escalation. Confirmed errors and quarantines are independent.
+Query outage reminders run daily, while collector and ingestion reminders run
+every four hours. Recoveries update the latest confirmed Discord message.
+The journal includes the transition and opaque incident key for each delivery.
 
 Limits: configuration/CLI parsing failures occur before reporting starts. Native
 aborts, OOM kills and power loss cannot reliably run an upload; an unclean marker
@@ -499,11 +511,13 @@ optimization logs before proposing work, and verify improvements on the target
 hardware before changing automatic defaults. Sparse data means "keep collecting,"
 not "hardware is slow."
 A separate six-hour data-quality query counts inventory-only, sampled and stable
-reports. Five installations of the same version, each with at least three reports
-spanning two hours and no backend samples, fail both the agent briefing and the
-five-minute service check. Only the newest release line (`newest_release_line`,
+reports. Five installations of the same version with at least three reports
+spanning two hours and no backend samples are listed. The briefing and five-minute
+check fail at five installations and 0.5% of the version. A separate fleet check
+fails if at least five installations send periodic reports over 30 minutes and
+none supply any backend samples. Only the newest release line (`newest_release_line`,
 the highest major.minor among v-prefixed release builds) can fail it; older lines
-are still listed with `legacy: true` and alert at info severity, because only an
+are still listed with `legacy: true` and appear in the summary, because only an
 upgrade changes them. Source builds and commit versions are never legacy. This flags sustained missing samples even when HTTPS
 and the database are healthy. `inventory_only_clusters` separately shows observed
 pool connection warnings and mining phase; neither a mining checkpoint nor the

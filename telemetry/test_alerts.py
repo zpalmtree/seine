@@ -98,10 +98,91 @@ class AlertsTests(unittest.TestCase):
                 self.item = alerts.issue(category, 'outage', 'Collector unavailable')
                 self.tick(1000, known={category})
                 self.tick(1300, known={category})
-                self.tick(1300 + alerts.REPEAT_SECONDS - 1, known={category})
+                repeat = 86400 if category == 'monitor' else 14400
+                self.tick(1300 + repeat - 1, known={category})
                 self.assertEqual(len(self.sent), 1)
-                self.tick(1300 + alerts.REPEAT_SECONDS, known={category})
+                self.tick(1300 + repeat, known={category})
                 self.assertEqual([x[0] for x in self.sent], ['FIRING', 'REMINDER'])
+
+    def test_pool_spike_needs_fifteen_minutes_and_thirty_to_clear(self):
+        self.item = alerts.issue('pool', 'pool', 'Spike')
+        for now in (1000, 1300, 1600):
+            self.tick(now)
+        self.assertFalse(self.sent)
+        self.tick(1900)
+        for now in range(2200, 4000, 300):
+            self.tick(now, [])
+        self.assertEqual([x[0] for x in self.sent], ['FIRING'])
+        self.tick(4000, [])
+        self.assertEqual([x[0] for x in self.sent], ['FIRING', 'CLEARED'])
+
+    def test_unknown_check_interrupts_pending_pool_spike(self):
+        self.item = alerts.issue('pool', 'pool', 'Spike')
+        self.tick(1000)
+        self.tick(1300, [], known=set())
+        self.tick(1900)
+        self.tick(2200)
+        self.assertFalse(self.sent)
+        self.tick(2800)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_fleet_scaled_quality_and_total_sample_loss(self):
+        quality = {'versions': [{'version': 'v1', 'installations': 1001,
+                                 'sustained_inventory_only_installations': 5}]}
+        self.assertTrue(alerts.evaluate({'quality': quality})[0][0]['digest'])
+        quality['versions'][0]['installations'] = 1000
+        self.assertFalse(alerts.evaluate({'quality': quality})[0][0]['digest'])
+        quality['all_samples_missing'] = True
+        active, _ = alerts.evaluate({'quality': quality})
+        self.assertEqual(active[0]['severity'], 'critical')
+        self.assertTrue(active[1]['digest'])
+
+    def test_daily_digest_coalesces_retries_and_skips_empty_days(self):
+        morning = alerts.datetime(2026, 12, 13, 9, tzinfo=alerts.EASTERN).timestamp()
+        self.item = alerts.issue('pool', 'pool', 'Brief spike')
+        self.tick(morning - 900)
+        self.tick(morning - 600)
+        self.tick(morning - 300, [])
+        self.assertEqual(self.sent, [])
+        item = alerts.issue('performance', 'v1', 'Background drift', digest=True)
+        with self.assertRaises(OSError):
+            self.tick(morning, [item], {'performance'}, sender=lambda *args: (_ for _ in ()).throw(OSError()))
+        self.tick(morning + 300, [item], {'performance'})
+        self.tick(morning + 600, [], {'performance'})
+        self.tick(morning + 86400, [], {'performance'})
+        self.assertEqual([x[0] for x in self.sent], ['DIGEST'])
+        self.assertIn('Brief spike', self.sent[0][1]['summary'])
+        self.assertIn('Background drift', self.sent[0][1]['summary'])
+
+    def test_unclean_rate_step_escalates_and_existing_background_stays_quiet(self):
+        self.tick(1000)
+        self.tick(1300)
+        self.sent.clear()
+        self.item.update(digest=True, affected=40, version='v1', unclean_rate=.4)
+        self.tick(1600)
+        self.tick(1900)
+        self.assertFalse(self.sent)
+        self.item.update(unclean_rate=.5)
+        self.tick(2200)
+        self.tick(2500)
+        self.assertEqual(self.sent[0][0], 'FIRING')
+        self.assertIn('40.0% to 50.0%', self.sent[0][1]['summary'])
+
+    def test_clear_edits_confirmed_message_after_restart(self):
+        self.tick(1000)
+        self.tick(1300, sender=lambda *args: '12345')
+        self.state = json.loads(json.dumps(self.state))
+        self.tick(1600, [])
+        url = 'https://discord.com/api/webhooks/example/token?thread_id=32'
+        with patch('urllib.request.build_opener') as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"id":"12345"}'
+            self.tick(1900, [], sender=lambda *args: alerts.deliver(url, *args))
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_method(), 'PATCH')
+            self.assertEqual(request.full_url, url.split('?')[0] + '/messages/12345?thread_id=32')
+            self.assertNotIn(self.item['key'], self.state['incidents'])
 
     def test_quiet_incident_does_not_suppress_a_new_version(self):
         self.tick(1000)

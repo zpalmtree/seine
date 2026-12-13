@@ -74,9 +74,8 @@ def main():
     if not failed and quality.get('status') == 'error':
         failed = True
         briefing['assessment'] = (
-            'Hardware inventory is arriving without performance samples from at least five '
-            'installations of one version on the newest release line, each reporting at least three '
-            'times over two hours. '
+            'Performance samples are missing across the reporting fleet or from at least five '
+            'installations and 0.5% of a current version. '
             'Investigate the miner sampling path and pool connectivity using inventory_only_clusters; '
             'missing samples alone do not prove a sampling bug.'
         )

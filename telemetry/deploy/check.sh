@@ -35,15 +35,18 @@ if [[ "${1:-}" == --infrastructure-only ]]; then
 fi
 quality="$("${compose[@]}" exec -T db psql -X -U telemetry -d telemetry -qAt -v ON_ERROR_STOP=1 < "$deploy_dir/../data_quality.sql")"
 diagnostics="$("${compose[@]}" exec -T db psql -X -U telemetry -d telemetry -qAt -v ON_ERROR_STOP=1 < "$deploy_dir/../diagnostic_alerts.sql")"
-python3 - "$quality" "$diagnostics" <<'PYTHON'
+python3 - "$quality" "$diagnostics" "$deploy_dir/.." <<'PYTHON'
 import json, sys
-quality, diagnostics = map(json.loads, sys.argv[1:])
+sys.path.insert(0, sys.argv[3])
+from alerts import evaluate
+quality, diagnostics = map(json.loads, sys.argv[1:3])
 failures = []
 if quality['status'] != 'ok':
     failures.append('Telemetry data quality failed: sustained hardware-only reports without backend samples.')
-if diagnostics['status'] == 'attention':
-    failures.append('Miner reliability needs attention: errors or unclean runs above the per-version share on the newest release line, or failed installs or paused mining on at least three installations of one version, in 24 hours. Run telemetry/agent_report.py.')
+findings, _ = evaluate({'diagnostics': diagnostics})
+if any(item['category'] == 'diagnostics' and not item.get('digest') for item in findings):
+    failures.append('Miner errors, failed installs or paused mining need attention. Run telemetry/agent_report.py.')
 if failures:
     sys.exit('\n'.join(failures))
 PYTHON
-echo 'Telemetry HTTPS, database, retention, disk, backups, sample completeness and miner reliability thresholds are healthy.'
+echo 'Scheduled telemetry checks passed. See the daily summary for background fleet findings.'
