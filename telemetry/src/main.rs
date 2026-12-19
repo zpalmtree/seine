@@ -104,6 +104,26 @@ async fn connect(config: &tokio_postgres::Config) -> Result<Client, tokio_postgr
     Ok(client)
 }
 
+const PRUNE_BATCH: i64 = 1000;
+
+/// Deletes every expired report. Each batch is its own transaction, so a large backlog
+/// stays within the statement timeout and completed batches survive a later failure.
+async fn prune_expired(db: &Client) -> Result<u64, tokio_postgres::Error> {
+    let mut total = 0;
+    loop {
+        let deleted = db
+            .execute(
+                "DELETE FROM telemetry_reports WHERE report_id = ANY (ARRAY(SELECT report_id FROM telemetry_reports WHERE received_at < now() - interval '30 days' ORDER BY received_at LIMIT $1))",
+                &[&PRUNE_BATCH],
+            )
+            .await?;
+        total += deleted;
+        if deleted < PRUNE_BATCH as u64 {
+            return Ok(total);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Intended for a local/private database. Use a local TLS proxy for a remote DB.
@@ -122,16 +142,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             installations: HashMap::new(),
         })),
     };
-    let maintenance = app.clone();
+    let maintenance_config = app.db_config.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         loop {
             interval.tick().await;
-            let app = maintenance.clone();
-            // Bounded retention batches avoid long table locks.
-            let guard = app.db.lock().await;
-            if let Some(db) = guard.as_ref() {
-                let _ = db.execute("DELETE FROM telemetry_reports WHERE report_id IN (SELECT report_id FROM telemetry_reports WHERE received_at < now() - interval '30 days' LIMIT 100000)", &[]).await;
+            // A separate connection keeps ingestion from waiting on retention.
+            let result = async {
+                let db = connect(&maintenance_config).await?;
+                prune_expired(&db).await
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("telemetry retention cleanup failed, retrying in an hour: {error}");
             }
         }
     });
