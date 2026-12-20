@@ -279,7 +279,7 @@ thresholds without constructing the full seven-day diagnostic clusters. Failed
 alert queries log a bounded failure category (including statement or lock timeout)
 without logging SQL, reports or connection credentials. No reports does not mean
 no failures.
-The full on-demand diagnostic report has a 60-second statement deadline and
+The full on-demand diagnostic report has a 150-second statement deadline and
 scheduled diagnostic checks use a 30-second deadline.
 The briefing groups typed details and phases separately and prioritizes recorded errors
 and structured causes before common warnings. Its `unclean_run_clusters` includes hardware,

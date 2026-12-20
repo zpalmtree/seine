@@ -1,7 +1,7 @@
 BEGIN READ ONLY;
 -- The on-demand report builds seven-day clusters. Scheduled checks use the
 -- separate diagnostic_alerts.sql query and retain their shorter deadline.
-SET LOCAL statement_timeout = '60s';
+SET LOCAL statement_timeout = '150s';
 SET LOCAL lock_timeout = '2s';
 -- Row estimates for the jsonb expansions are far too high, and the planner would
 -- keep the shorter scans on one process; decode payloads in parallel.

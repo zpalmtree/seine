@@ -1,5 +1,5 @@
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SET LOCAL statement_timeout = '90s';
+SET LOCAL statement_timeout = '240s';
 SET LOCAL lock_timeout = '2s';
 -- Row estimates for the jsonb expansions are far too high; keep the scan parallel.
 SET LOCAL parallel_tuple_cost = 0.01;

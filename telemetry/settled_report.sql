@@ -1,5 +1,5 @@
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SET LOCAL statement_timeout = '15s';
+SET LOCAL statement_timeout = '60s';
 SET LOCAL lock_timeout = '2s';
 SET LOCAL jit = off;
 SET LOCAL work_mem = '64MB';
