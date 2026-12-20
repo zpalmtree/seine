@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from alerts import advance, evaluate, format_message, issue
+from alerts import advance, daily_summary, evaluate, format_message, issue
 
 
 def messages():
@@ -17,6 +17,11 @@ def messages():
             {'version': 'v0.2.35', 'affected_installations': 3, 'reporting_versions': ['v0.2.36']},
             {'version': 'unknown', 'affected_installations': 3, 'reporting_versions': ['v0.2.26']},
         ]}})
+    fleet, _ = evaluate({'diagnostics': {'recent_unclean_versions': [
+        {'version': 'v0.3.1', 'affected_installations': 1020, 'counted_installations': 1020,
+         'installations_24h': 1200, 'legacy': False, 'needs_attention': True,
+         'identical_machines': {'os': 'linux', 'logical_cpus': 4, 'memory_gib': 8, 'requested_threads': 2,
+                                'counted_installations': 1000, 'installations_24h': 1100}}]}})
     drop = {'version': 'v0.3.1', 'baseline_version': 'v0.3.0',
             'hardware': {'cpu_model': 'Example CPU (fixture)'}, 'build': [],
             'settings': {'backend': 'cpu'}, 'installations': 5, 'affected_installations': 3,
@@ -37,6 +42,7 @@ def messages():
         'unclean-upgrade': ('FIRING', unclean[0]),
         'unclean-unknown': ('FIRING', unclean[1]),
         'unclean-cleared': ('CLEARED', unclean[0]),
+        'unclean-identical-machines': ('DIGEST', daily_summary(fleet)),
     }
     fixtures = {name: format_message(transition, record, now)
                 for name, (transition, record) in cases.items()}

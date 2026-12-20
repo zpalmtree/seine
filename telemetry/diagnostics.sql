@@ -230,11 +230,57 @@ WITH installations AS MATERIALIZED (
            jsonb_agg(DISTINCT u.version ORDER BY u.version) AS reporting_versions
     FROM unclean u JOIN unclean_installations i USING (installation_id)
     GROUP BY 1
+), recent_hardware AS MATERIALIZED (
+    SELECT installation_id, version, hardware_hash, max(report_id) AS report_id
+    FROM telemetry_report_facts
+    WHERE received_at >= now() - interval '24 hours'
+      AND NOT debug_build AND has_diagnostics AND hardware_hash IS NOT NULL
+    GROUP BY 1, 2, 3
+), hardware_shapes AS MATERIALIZED (
+    -- Derived rows hold only a hash of the hardware. Decode one report per hash; the
+    -- sub-select keeps this an index lookup whatever join methods are enabled.
+    SELECT hardware_hash, (
+        SELECT jsonb_build_object('os', h->'os', 'logical_cpus', h->'logical_cpus',
+                                  'memory_gib', h->'memory_gib',
+                                  'requested_threads', h #> '{resources,requested_threads}')
+        FROM telemetry_reports r CROSS JOIN LATERAL unnest(ARRAY[r.payload->'hardware']) h
+        WHERE r.report_id = k.report_id) AS shape
+    FROM (SELECT hardware_hash, max(report_id) AS report_id FROM recent_hardware GROUP BY 1) k
+), installation_shapes AS MATERIALIZED (
+    SELECT DISTINCT installation_id, version, shape
+    FROM recent_hardware JOIN hardware_shapes USING (hardware_hash)
+), unclean_shapes AS (
+    SELECT u.previous_version AS version, s.shape,
+           count(DISTINCT u.installation_id) AS counted_installations
+    FROM unclean u JOIN unclean_installations i USING (installation_id)
+    JOIN (SELECT DISTINCT installation_id, shape FROM installation_shapes) s USING (installation_id)
+    WHERE (u.diagnostics->>'previous_run_rebooted')::boolean IS NOT TRUE
+      AND NOT (i.new_installation AND i.restarts = 1)
+    GROUP BY 1, 2
+), identical_machines AS (
+    -- One operator's fleet can outnumber everyone else. The group of identical machines
+    -- with the most unclean runs is rated apart when it has at least 100 of them, at
+    -- 10% or more and above the version's overall rate; setting aside a healthier
+    -- group would only raise the rate of the rest.
+    SELECT DISTINCT ON (g.version) g.version, g.shape, g.counted_installations, g.installations_24h
+    FROM (SELECT u.version, u.shape, u.counted_installations,
+                 greatest(coalesce(s.installations, 0), u.counted_installations) AS installations_24h
+          FROM unclean_shapes u
+          LEFT JOIN (SELECT version, shape, count(DISTINCT installation_id) AS installations
+                     FROM installation_shapes GROUP BY 1, 2) s USING (version, shape)) g
+    JOIN recent_unclean r USING (version)
+    LEFT JOIN recent_installations i USING (version)
+    WHERE g.counted_installations >= 100
+      AND g.counted_installations >= 0.10 * g.installations_24h
+      AND g.counted_installations * greatest(coalesce(i.installations, 0), r.affected_installations)
+          > r.counted_installations * g.installations_24h
+    ORDER BY g.version, g.counted_installations DESC, g.shape::text
 ), recent_errors_rated AS (
     -- Errors and unclean runs scale with each version's fleet: attention needs at
     -- least three installations and 5% (errors) or 10% (unclean runs) of the
     -- version's installations reporting in 24 hours. Older release lines and
-    -- unattributed runs are listed but only an upgrade changes them.
+    -- unattributed runs are listed but only an upgrade changes them. Unclean runs are
+    -- rated without the group in identical_machines.
     SELECT r.version, r.affected_installations,
            greatest(coalesce(i.installations, 0), r.affected_installations) AS installations_24h,
            r.version IN (SELECT version FROM legacy_versions) AS legacy,
@@ -246,12 +292,18 @@ WITH installations AS MATERIALIZED (
     SELECT r.version, r.affected_installations, r.counted_installations,
            r.rebooted_installations, r.new_installation_single_restarts, r.reporting_versions,
            greatest(coalesce(i.installations, 0), r.affected_installations) AS installations_24h,
+           CASE WHEN g.version IS NOT NULL THEN
+             g.shape || jsonb_build_object('counted_installations', g.counted_installations,
+                                           'installations_24h', g.installations_24h) END AS identical_machines,
            r.version IN (SELECT version FROM legacy_versions) AS legacy,
-           r.counted_installations >= 3
-             AND r.counted_installations >= 0.10 * greatest(coalesce(i.installations, 0), r.affected_installations)
+           r.counted_installations - coalesce(g.counted_installations, 0) >= 3
+             AND r.counted_installations - coalesce(g.counted_installations, 0)
+                 >= 0.10 * (greatest(coalesce(i.installations, 0), r.affected_installations)
+                            - coalesce(g.installations_24h, 0))
              AND r.version <> 'unknown'
              AND r.version NOT IN (SELECT version FROM legacy_versions) AS needs_attention
     FROM recent_unclean r LEFT JOIN recent_installations i USING (version)
+    LEFT JOIN identical_machines g USING (version)
 )
 SELECT jsonb_build_object(
     'window_days', 7,

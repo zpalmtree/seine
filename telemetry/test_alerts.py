@@ -291,6 +291,36 @@ class AlertsTests(unittest.TestCase):
         self.assertIn('Previous run v0.3.1: 4 installations', active[0]['summary'])
         self.assertIn('8 more after a reboot or one restart of a new installation are not counted', active[0]['summary'])
 
+    def test_identical_machines_are_summarised_apart_from_the_unclean_rate(self):
+        row = {'version': 'v0.3.1', 'affected_installations': 1030, 'counted_installations': 1020,
+               'installations_24h': 1200, 'legacy': False, 'needs_attention': True, 'reporting_versions': ['v0.3.1'],
+               'identical_machines': {'os': 'linux', 'logical_cpus': 4, 'memory_gib': 8, 'requested_threads': 2,
+                                      'counted_installations': 1000, 'installations_24h': 1100}}
+        def active():
+            return alerts.evaluate({'diagnostics': {'recent_unclean_versions': [row]}})[0]
+        group, rest = active()
+        self.assertEqual((rest['affected'], rest['unclean_rate']), (20, .2))
+        self.assertIn('1000 more in one group of identical machines are rated apart', rest['summary'])
+        self.assertIn('10 more after a reboot', rest['summary'])
+        self.assertIn('1000 of 1100 identical machines (linux, 4 CPUs, 8 GB RAM, 2 threads)', group['summary'])
+        self.assertNotIn('unclean_rate', group)
+        # An open fleet-wide incident clears and the lower rate becomes the baseline.
+        state = {'incidents': {rest['key']: dict(rest, digest=False, first_seen=0, last_sent=0, message_id='1')},
+                 'unclean_rates': {rest['key']: {'at': 0, 'rate': .4}}, 'last_check': 0}
+        sent = []
+        for now in (300, 600, 900):
+            alerts.advance(state, active(), {'diagnostics'}, now, lambda t, r, n: sent.append(t), lambda s: None)
+        self.assertEqual([t for t in sent if t != 'DIGEST'], ['CLEARED'])
+        self.assertEqual(state['unclean_rates'][rest['key']]['rate'], .2)
+        # The group stays in the summary when nobody else is above the threshold.
+        row['needs_attention'] = False
+        only, = active()
+        self.assertEqual(only['key'], group['key'])
+        self.assertTrue(only['digest'])
+        self.assertIn(only['summary'], alerts.daily_summary([only])['summary'])
+        row['legacy'] = True
+        self.assertEqual(active(), [])
+
     def test_update_failures_and_unsupported_work_alert_at_three_installations(self):
         active, _ = alerts.evaluate({'diagnostics': {
             'recent_error_versions': [], 'recent_unclean_versions': [],

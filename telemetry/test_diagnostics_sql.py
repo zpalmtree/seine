@@ -170,6 +170,64 @@ class DiagnosticSQLTests(unittest.TestCase):
         self.assertEqual((row['affected_installations'], row['counted_installations'], row['installations_24h']), (10, 3, 30))
         self.assertTrue(row['needs_attention'])
 
+    def test_one_group_of_identical_machines_is_rated_apart(self):
+        fixture = json.loads((Path(__file__).parent / 'diagnostics-fixture.json').read_text())
+        fixture['miner_version'] = 'v0.3.1'
+        fixture['diagnostics'].pop('previous_run', None)
+        def add(name, count, cpus, unclean, threads=2, models=1):
+            # Each machine reported two days ago, then today, changing CPU model between hosts.
+            fixture['hardware']['logical_cpus'] = cpus
+            fixture['hardware']['resources']['requested_threads'] = threads
+            texts = []
+            for value in (False, unclean):
+                fixture['diagnostics']['previous_run_unclean'] = value
+                if value:
+                    fixture['diagnostics']['previous_run'] = {
+                        'miner_version': 'v0.3.1', 'build_commit': 'unknown', 'phase': 'mining', 'uptime_secs': 60}
+                texts.append(json.dumps(fixture).replace("'", "''"))
+                fixture['diagnostics'].pop('previous_run', None)
+            self.query(f"""
+              INSERT INTO telemetry_reports
+              SELECT md5('{name}' || i || '/' || d), md5('{name}' || i), now() - d * interval '2 days',
+                     jsonb_set(CASE d WHEN 0 THEN '{texts[1]}'::jsonb ELSE '{texts[0]}'::jsonb END,
+                               '{{hardware,cpu_model}}', to_jsonb('CPU ' || i % {models}))
+              FROM generate_series(1,{count}) i, generate_series(0,1) d;
+            """)
+        def row():
+            result = self.diagnostics()
+            return result['recent_unclean_versions'][0], result['status']
+        add('fleet', 150, cpus=4, unclean=True, models=3)
+        add('fleet-ok', 5, cpus=4, unclean=False)
+        add('others', 95, cpus=16, unclean=False)
+        add('others-bad', 5, cpus=32, unclean=True)
+        rated, status = row()
+        self.assertEqual((rated['counted_installations'], rated['installations_24h']), (155, 255))
+        self.assertEqual(rated['identical_machines'], {
+            'os': fixture['hardware']['os'], 'logical_cpus': 4, 'memory_gib': 64, 'requested_threads': 2,
+            'counted_installations': 150, 'installations_24h': 155})
+        self.assertFalse(rated['needs_attention'])
+        self.assertEqual(status, 'ok')
+        # The remaining installations still raise attention on their own rate.
+        add('others-worse', 10, cpus=8, unclean=True)
+        rated, status = row()
+        self.assertTrue(rated['needs_attention'])
+        self.assertEqual(status, 'attention')
+        # The same CPUs with other requested threads are a different group, and 99 is too few.
+        self.query('TRUNCATE telemetry_report_facts, telemetry_reports')
+        add('a', 99, cpus=4, unclean=True, threads=2)
+        add('b', 60, cpus=4, unclean=True, threads=3)
+        rated, _ = row()
+        self.assertIsNone(rated['identical_machines'])
+        self.assertTrue(rated['needs_attention'])
+        # A large group healthier than the rest is not set aside.
+        self.query('TRUNCATE telemetry_report_facts, telemetry_reports')
+        add('big-bad', 100, cpus=4, unclean=True)
+        add('big-ok', 800, cpus=4, unclean=False)
+        add('rest', 50, cpus=8, unclean=True)
+        rated, _ = row()
+        self.assertIsNone(rated['identical_machines'])
+        self.assertTrue(rated['needs_attention'])
+
     def test_older_release_lines_are_reported_without_failing_data_quality(self):
         fixture = json.loads((Path(__file__).parent / 'diagnostics-fixture.json').read_text())
         def add(version, backends):

@@ -39,6 +39,14 @@ def label(value):
     return ''.join(c if c.isalnum() or c in ' ._()-' else '_' for c in str(value))[:100]
 
 
+def shape(group):
+    parts = [label(group.get('os') or 'unknown OS'), f'{group.get("logical_cpus") or "?"} CPUs',
+             f'{group.get("memory_gib") or "?"} GB RAM']
+    if group.get('requested_threads'):
+        parts.append(f'{group["requested_threads"]} threads')
+    return ', '.join(parts)
+
+
 def issue(category, key, summary, **presentation):
     return {'category': category, 'key': category + ':' + identity(key), 'summary': summary,
             **presentation}
@@ -86,6 +94,16 @@ def evaluate(results):
                              ('recent_unsupported_work_versions', 'mining paused on work this build cannot mine (these miners need an update)')]:
             for row in diagnostics.get(field, []):
                 count = row['affected_installations']
+                group = row.get('identical_machines')
+                # One operator's fleet is rated apart, so it can neither raise this
+                # alert alone nor hide a change among everyone else.
+                if group and not row.get('legacy') and row['version'] != 'unknown':
+                    active.append(issue('diagnostics', ['identical_machines', row['version']],
+                                        f'{label(row["version"])}: {group["counted_installations"]} of '
+                                        f'{group["installations_24h"]} identical machines ({shape(group)}) reported unclean '
+                                        'exits. Rated apart from other installations. Cause unknown.',
+                                        digest=True, affected=group['counted_installations'],
+                                        version=label(row['version'])))
                 # Errors and unclean runs carry a fleet-scaled verdict; install
                 # failures and paused mining alert at three on any version.
                 if row.get('needs_attention', count >= 3):
@@ -99,10 +117,15 @@ def evaluate(results):
                         # Reboots and single restarts of new installations are not counted.
                         count = row.get('counted_installations', count)
                         total = row.get('installations_24h')
+                        uncounted = row['affected_installations'] - count
+                        if group:
+                            count -= group['counted_installations']
+                            total = max(total - group['installations_24h'], count)
+                            attribution += (f' {group["counted_installations"]} more in one group of identical '
+                                            'machines are rated apart.')
                         presentation = dict(digest=True, affected=count, version=label(row['version']))
                         if total:
                             presentation['unclean_rate'] = count / total
-                        uncounted = row['affected_installations'] - count
                         if uncounted:
                             attribution += f' {uncounted} more after a reboot or one restart of a new installation are not counted.'
                     active.append(issue('diagnostics', [field, row['version']], f'{version}: {count} installations with {title} in 24 hours.{attribution} Run telemetry/agent_report.py for issue clusters.', **presentation))
