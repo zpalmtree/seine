@@ -100,10 +100,6 @@ WITH installations AS MATERIALIZED (
 ), pool_connection AS (
     SELECT installation_id, received_at, refused_at_limit
     FROM recent WHERE pool_warning
-), pool_connection_hours AS (
-    SELECT date_trunc('hour', received_at) AS hour, count(DISTINCT installation_id) AS installations
-    FROM pool_connection WHERE received_at < now() - interval '1 hour'
-    GROUP BY 1
 ), recent_hardware AS MATERIALIZED (
     SELECT installation_id, version, hardware_hash, max(report_id) AS report_id
     FROM telemetry_report_facts
@@ -123,6 +119,30 @@ WITH installations AS MATERIALIZED (
 ), installation_shapes AS MATERIALIZED (
     SELECT DISTINCT installation_id, version, shape
     FROM recent_hardware JOIN hardware_shapes USING (hardware_hash)
+), pool_connection_shapes AS (
+    SELECT s.shape, count(DISTINCT p.installation_id) AS installations,
+           bool_or(p.refused_at_limit) AS refused_at_limit
+    FROM pool_connection p
+    JOIN (SELECT DISTINCT installation_id, shape FROM installation_shapes) s USING (installation_id)
+    WHERE p.received_at >= now() - interval '1 hour'
+    GROUP BY 1
+), pool_fleet AS (
+    -- One operator's network can drop thousands of identical machines at once. The
+    -- group is rated apart when it is most of the last hour's warnings; a pool fault
+    -- still shows among everyone else. Refusals at the limit are never set aside.
+    SELECT shape, installations FROM pool_connection_shapes
+    WHERE installations >= 100 AND refused_at_limit IS NOT TRUE
+      AND 2 * installations > (SELECT count(DISTINCT installation_id) FROM pool_connection
+                               WHERE received_at >= now() - interval '1 hour')
+    ORDER BY installations DESC, shape::text LIMIT 1
+), pool_connection_rated AS MATERIALIZED (
+    SELECT p.* FROM pool_connection p
+    WHERE NOT EXISTS (SELECT 1 FROM installation_shapes s JOIN pool_fleet f USING (shape)
+                      WHERE s.installation_id = p.installation_id)
+), pool_connection_hours AS (
+    SELECT date_trunc('hour', received_at) AS hour, count(DISTINCT installation_id) AS installations
+    FROM pool_connection_rated WHERE received_at < now() - interval '1 hour'
+    GROUP BY 1
 ), unclean_shapes AS (
     SELECT u.previous_version AS version, s.shape,
            count(DISTINCT u.installation_id) AS counted_installations
@@ -185,9 +205,10 @@ SELECT jsonb_build_object(
     'recent_install_failure_versions', coalesce((SELECT jsonb_agg(r ORDER BY version) FROM recent_install_failures r), '[]'::jsonb),
     'recent_unsupported_work_versions', coalesce((SELECT jsonb_agg(r ORDER BY version) FROM recent_paused r), '[]'::jsonb),
     'pool_connection_warnings', jsonb_build_object(
-        'last_hour_installations', (SELECT count(DISTINCT installation_id) FROM pool_connection WHERE received_at >= now() - interval '1 hour'),
-        'last_hour_limit_installations', (SELECT count(DISTINCT installation_id) FROM pool_connection WHERE received_at >= now() - interval '1 hour' AND refused_at_limit),
-        'baseline_hourly_installations', (SELECT coalesce(sum(installations), 0) / 24.0 FROM pool_connection_hours)
+        'last_hour_installations', (SELECT count(DISTINCT installation_id) FROM pool_connection_rated WHERE received_at >= now() - interval '1 hour'),
+        'last_hour_limit_installations', (SELECT count(DISTINCT installation_id) FROM pool_connection_rated WHERE received_at >= now() - interval '1 hour' AND refused_at_limit),
+        'baseline_hourly_installations', (SELECT coalesce(sum(installations), 0) / 24.0 FROM pool_connection_hours),
+        'identical_machines', (SELECT shape || jsonb_build_object('installations', installations) FROM pool_fleet)
     ),
     'status', CASE WHEN EXISTS (SELECT 1 FROM recent_errors_rated WHERE needs_attention)
                     OR EXISTS (SELECT 1 FROM recent_unclean_rated WHERE needs_attention)

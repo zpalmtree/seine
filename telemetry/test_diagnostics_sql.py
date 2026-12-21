@@ -284,6 +284,51 @@ class DiagnosticSQLTests(unittest.TestCase):
         self.assertEqual(pool['last_hour_limit_installations'], 1)
         self.assertAlmostEqual(pool['baseline_hourly_installations'], 2 / 24)
 
+    def test_one_fleet_losing_its_connection_is_rated_apart(self):
+        fixture = json.loads((Path(__file__).parent / 'diagnostics-fixture.json').read_text())
+        fixture['diagnostics']['previous_run_unclean'] = False
+
+        def add(count, cpus, hours_ago=0.2, reason='connection_closed'):
+            value = copy.deepcopy(fixture)
+            value['hardware']['logical_cpus'] = cpus
+            value['hardware'].setdefault('resources', {})['requested_threads'] = 2
+            value['diagnostics']['events'] = [
+                {'code': 'warning', 'kind': 'connection', 'count': 1,
+                 'detail': {'operation': 'pool_read', 'reason': reason}}]
+            text = json.dumps(value).replace("'", "''")
+            self.query('INSERT INTO telemetry_reports SELECT '
+                       "md5(random()::text || g), md5(random()::text || g), "
+                       f"now() - interval '{hours_ago} hours', '{text}'::jsonb FROM generate_series(1, {count}) g")
+
+        def warnings():
+            return self.diagnostics()['pool_connection_warnings']
+
+        add(150, cpus=4)
+        add(48, cpus=4, hours_ago=5)
+        add(24, cpus=16, hours_ago=5)
+        add(12, cpus=16)
+        pool = warnings()
+        self.assertEqual(pool['last_hour_installations'], 12)
+        self.assertAlmostEqual(pool['baseline_hourly_installations'], 1.0)
+        self.assertEqual(pool['identical_machines'], {
+            'os': fixture['hardware']['os'], 'logical_cpus': 4,
+            'memory_gib': fixture['hardware']['memory_gib'], 'requested_threads': 2, 'installations': 150})
+        # A fault that reaches everyone else as well still counts them.
+        add(130, cpus=8)
+        self.assertEqual(warnings()['last_hour_installations'], 142)
+        # Once the fleet is not most of the warnings, nothing is set apart.
+        add(30, cpus=32)
+        pool = warnings()
+        self.assertIsNone(pool['identical_machines'])
+        self.assertEqual(pool['last_hour_installations'], 322)
+        # Refusals at the pool's connection limit are the pool's doing.
+        self.query('TRUNCATE telemetry_report_facts, telemetry_reports')
+        add(150, cpus=4)
+        add(1, cpus=4, reason='pool_connection_limit')
+        pool = warnings()
+        self.assertIsNone(pool['identical_machines'])
+        self.assertEqual((pool['last_hour_installations'], pool['last_hour_limit_installations']), (151, 1))
+
     def test_schema8_context_groups_loaded_software_and_interrupted_cleanup(self):
         fixture = json.loads((Path(__file__).parent / 'reliability-fixture.json').read_text())
         fixture['schema_version'] = 8

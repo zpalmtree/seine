@@ -309,7 +309,10 @@ largest group of identical machines (same OS, logical CPUs, memory and requested
 threads) is rated apart when at least 100 of them count, at 10% or more and above the
 version's overall rate. `identical_machines` lists that group; it appears in the daily
 summary, and the alert and its baseline use the remaining installations. A fault limited
-to that machine shape therefore shows only in the summary. Each row carries `installations_24h`, `legacy` and
+to that machine shape therefore shows only in the summary. `pool_connection_warnings`
+sets one such group apart the same way when at least 100 of its machines, and more than
+half of all affected installations, warned in the last hour and none was refused at the
+connection limit. Each row carries `installations_24h`, `legacy` and
 `needs_attention`, and `unclean_run_clusters` carries `installations_rebooted`. Older release lines and the
 explicitly unknown-version bucket of unattributed interrupted runs stay listed but
 never raise attention. Failed self-update installs and mining paused on unsupported

@@ -134,8 +134,19 @@ def evaluate(results):
             known.add('pool')
             recent = pool['last_hour_installations']
             baseline = float(pool['baseline_hourly_installations'] or 0)
+            # One operator's fleet is rated apart, as for unclean exits: its own
+            # network can drop thousands of machines while everyone else is fine.
+            group = pool.get('identical_machines')
+            apart = ''
+            if group:
+                apart = f' {group["installations"]} more in one group of identical machines are rated apart.'
+                active.append(issue('pool', 'identical_machines',
+                                    f'{group["installations"]} identical machines ({shape(group)}) reported pool '
+                                    'connection failures in one hour. Rated apart from other installations; '
+                                    'their own network is the likely cause.',
+                                    digest=True, affected=group['installations']))
             if recent >= max(POOL_SPIKE_MIN_INSTALLATIONS, POOL_SPIKE_FACTOR * baseline):
-                active.append(issue('pool', 'connection_spike', f'{recent} installations reported pool connection failures in the last hour (prior-day average {baseline:.0f}/hour); {pool["last_hour_limit_installations"]} were refused at the pool connection limit. Check gateway and network health. Reports do not identify the pool.',
+                active.append(issue('pool', 'connection_spike', f'{recent} installations reported pool connection failures in the last hour (prior-day average {baseline:.0f}/hour); {pool["last_hour_limit_installations"]} were refused at the pool connection limit.{apart} Check gateway and network health. Reports do not identify the pool.',
                                     title='Pool connection warnings increased', affected=recent))
     performance = results.get('performance')
     if performance is not None:

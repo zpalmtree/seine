@@ -351,6 +351,24 @@ class AlertsTests(unittest.TestCase):
         self.assertEqual(evaluate(19, 0.0)[0], [], 'a handful of miners is not a fleet spike')
         self.assertEqual(len(evaluate(20, 0.0)[0]), 1)
 
+    def test_one_fleet_losing_its_connection_goes_to_the_daily_summary(self):
+        def evaluate(recent):
+            return alerts.evaluate({'diagnostics': {
+                'recent_error_versions': [], 'recent_unclean_versions': [],
+                'pool_connection_warnings': {
+                    'last_hour_installations': recent, 'last_hour_limit_installations': 0,
+                    'baseline_hourly_installations': 40.0,
+                    'identical_machines': {'os': 'linux', 'logical_cpus': 4, 'memory_gib': 8,
+                                           'requested_threads': 2, 'installations': 7000}}}})[0]
+        fleet, = evaluate(60)
+        self.assertTrue(fleet['digest'])
+        self.assertIn('7000 identical machines (linux, 4 CPUs, 8 GB RAM, 2 threads)', fleet['summary'])
+        # A pool fault reaches the other installations too.
+        fleet, spike = evaluate(900)
+        self.assertFalse(spike.get('digest'))
+        self.assertIn('900 installations', spike['summary'])
+        self.assertIn('7000 more in one group of identical machines are rated apart', spike['summary'])
+
     def test_regression_requires_breadth_not_one_bad_rig(self):
         cohort = dict(version='v2', baseline_version='v1', hardware={'cpu_model': 'CPU'},
                       build=[], settings={'backend': 'cpu'}, installations=5,
